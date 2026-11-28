@@ -148,15 +148,10 @@ class TextDocument(DocumentPlugin):
             yield chunk_info
 
     async def get_document_summary(self) -> str:
-        """Summarize the document with the LLM if it is small enough."""
-        text = await self._text(errors="replace")
-        llm = self.source.context.llm
-        if len(text) <= self.summary_length and llm is not None:
-            prompt = [
-                ("system", self.source.config.doc_summary_prompt),
-                ("user", "Write no more than two paragraphs to summarize the "
-                 "following document:\n\n" + text),
-            ]
-            summaries = await llm([prompt])
-            return summaries[0]
+        """Text documents provide no structural summary.
+
+        The full-text (medium-doc) summarization is the indexer's job, not
+        the handle's; reporting no summary lets the indexer choose between
+        the full-text case and span summaries.
+        """
         return ""

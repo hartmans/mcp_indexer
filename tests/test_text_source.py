@@ -178,7 +178,13 @@ async def test_text_file_pointer_retrieval(tmp_path, mock_context):
 
 
 @pytest.mark.asyncio
-async def test_text_file_source_get_document_summary_summarizes_small_documents(tmp_path, test_context):
+async def test_text_file_source_get_document_summary_returns_empty(tmp_path, test_context):
+    """Text documents provide no structural summary.
+
+    The full-text (medium-doc) summarization is the indexer's job, not the
+    handle's; get_document_summary reports none so the indexer decides
+    between the full-text case and span summaries.
+    """
     (tmp_path / "small.txt").write_text("Short document body", encoding="utf-8")
 
     llm = FakeLlm()
@@ -191,8 +197,8 @@ async def test_text_file_source_get_document_summary_summarizes_small_documents(
 
     assert meta["title"] == "small.txt"
     assert "summary" not in meta
-    assert summary == "summary:Short document body"
-    assert len(llm.calls) == 1
+    assert summary == ""
+    assert llm.calls == []
 
 
 @pytest.mark.asyncio

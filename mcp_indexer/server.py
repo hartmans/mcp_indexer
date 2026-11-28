@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from .context import Context
+from .config import FULL_DOCUMENT_LENGTH
 from .indexer import Indexer
 from .search import SearchResult, search
 from .models import Document, DocumentChunk
@@ -18,9 +19,6 @@ from .plugins.base import DocumentSource
 from .retrieval import fetch_chunk
 
 logger = logging.getLogger(__name__)
-
-# If a document's total semantic length is below this threshold we return the full text.
-FULL_DOCUMENT_LENGTH = 10_000
 
 
 def _create_server() -> MCPServer:

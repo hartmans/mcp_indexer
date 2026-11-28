@@ -5,6 +5,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 T = TypeVar("T", bound=BaseModel)
 
+# A document whose total semantic length is below this threshold is served
+# as full inline text by fetch_document; above it, fetch returns the
+# semantic chunks. Chunk summaries are therefore never useful for a doc
+# below this size.
+FULL_DOCUMENT_LENGTH = 10_000
+
+# Default size cap below which a doc summary is generated from the full text
+# rather than span summaries. File sources override it per source.
+DEFAULT_SUMMARY_LENGTH = 65_536
+
 
 def normalize_extension(extension: str) -> str:
     """Canonicalize a file extension for extension-map keys.

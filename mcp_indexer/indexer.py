@@ -13,10 +13,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, List, Optional
 
-from sqlalchemy import delete, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
+from mcp_indexer.config import FULL_DOCUMENT_LENGTH, DEFAULT_SUMMARY_LENGTH
 from mcp_indexer.context import Context
 from mcp_indexer.llm import VECTOR_DIMENSIONS
 from mcp_indexer.models import ChunkSummary, Document, DocumentChunk, FailedDocument, IndexingWork, deserialize_metadata
@@ -410,21 +411,54 @@ class Indexer:
         )
 
     async def summarize_chunks_collection(self, source: DocumentSource):
-        # Get set of failed document_ids to skip
+        """Schedule chunk summaries for every doc that warrants them.
+
+        A doc is scheduled when it still has an unsummarized chunk and the
+        should_summarize_chunks predicate holds: at or above
+        FULL_DOCUMENT_LENGTH with multiple semantic chunks, or above the
+        summary cap. Docs below FULL_DOCUMENT_LENGTH are served as full
+        inline text by fetch, so their chunk summaries are never used; a
+        single semantic chunk at or below the summary cap is the whole
+        document, so a per-chunk summary adds nothing.
+        """
         failed_docs = await self._get_failed_documents(source)
-        
+        summary_length = self._summary_length(source)
         async with self.context.get_session() as session:
-            stmt = (
+            # Per-doc stats over semantic chunks (each chunk's root row).
+            total = func.coalesce(func.sum(DocumentChunk.semantic_length), 0)
+            n = func.count(func.distinct(DocumentChunk.semantic_chunk_id))
+            stats = (
+                select(
+                    DocumentChunk.document_id.label("document_id"),
+                    total.label("total"),
+                    n.label("n"),
+                )
+                .where(
+                    DocumentChunk.collection_id == source.id,
+                    DocumentChunk.order == DocumentChunk.semantic_chunk_id,
+                )
+                .group_by(DocumentChunk.document_id)
+                .subquery()
+            )
+            unsummarized = (
                 select(DocumentChunk.document_id)
                 .where(
                     DocumentChunk.collection_id == source.id,
                     DocumentChunk.summary_span.is_(None),
                 )
                 .distinct()
-                .order_by(DocumentChunk.document_id)
+            )
+            stmt = (
+                select(stats.c.document_id)
+                .where(
+                    stats.c.total >= FULL_DOCUMENT_LENGTH,
+                    or_(stats.c.n > 1, stats.c.total > summary_length),
+                    stats.c.document_id.in_(unsummarized),
+                )
+                .order_by(stats.c.document_id)
             )
             if failed_docs:
-                stmt = stmt.where(DocumentChunk.document_id.not_in(failed_docs))
+                stmt = stmt.where(stats.c.document_id.not_in(failed_docs))
             result = await session.execute(stmt)
             document_ids = result.scalars().all()
 
@@ -499,27 +533,49 @@ class Indexer:
 
         Pending child work is indexed first, the children's subtrees are
         converged, then the document's own chunk summaries and document
-        summary run. A summary that is not ready when it runs simply yields
-        no summary (the readiness gate is not overridden); completion
-        triggers keep the tree converging in the background.
+        summary run. The handle is probed once per document: the probe's
+        summary is passed to the document-summary run, and whether the
+        summary needs span summaries sets the chunk-summary priority. A
+        summary that is not ready when it runs simply yields no summary (the
+        readiness gate is not overridden); completion triggers keep the tree
+        converging in the background.
         """
         failed_docs = await self._get_failed_documents(source)
         if document_id in failed_docs:
             return
         await self._index_subtree_work(source, document_id)
         async with self.context.get_session() as session:
+            doc = await session.get(
+                Document, (source.id, document_id),
+                options=[selectinload(Document.chunks)],
+            )
             child_ids = (await session.execute(
                 select(Document.document_id).where(
                     Document.collection_id == source.id,
                     Document.parent_document_id == document_id,
                 )
             )).scalars().all()
+        if doc is None:
+            return
+        total = sum(
+            chunk.semantic_length or 0
+            for chunk in doc.chunks
+            if chunk.is_semantic_chunk
+        )
+        n_semantic_chunks = sum(
+            1 for chunk in doc.chunks if chunk.is_semantic_chunk
+        )
+        needs_chunks, handle_summary = await self.doc_summary_needs_chunks(
+            source, doc,
+        )
         if child_ids:
             await asyncio.gather(*(
                 self._summarize_subtree(source, child_id)
                 for child_id in child_ids
             ))
-        await self._summarize_result_chunks(source, document_id)
+        await self._summarize_result_chunks(
+            source, document_id, needs_chunks, total, n_semantic_chunks,
+        )
         async with self.context.get_session() as session:
             needs_summary = (await session.execute(
                 select(Document.summary).where(
@@ -534,6 +590,7 @@ class Indexer:
                 PRIORITY_SUMMARIZE_RESULTS,
                 self.summarize_document,
                 source=source, document_id=document_id,
+                handle_summary=handle_summary,
                 key=(source.id, document_id),
             )
             try:
@@ -613,9 +670,17 @@ class Indexer:
         )
 
     async def _summarize_result_chunks(
-        self, source: DocumentSource, document_id: str,
+        self, source: DocumentSource, document_id: str, needs_chunks: bool,
+        total: int, n_semantic_chunks: int,
     ) -> None:
-        """Chunk-level summaries for one document, awaited to completion."""
+        """Chunk-level summaries for one document, awaited to completion.
+
+        The priority reflects whether the document summary needs them: a doc
+        whose summary depends on span summaries (needs_chunks) gets them at
+        the summarize_results priority; other docs that still warrant chunk
+        summaries get them at the lower chunk-summary priority. Docs that
+        need no chunk summaries at all are skipped.
+        """
         async with self.context.get_session() as session:
             result = await session.execute(
                 select(DocumentChunk.document_id).where(
@@ -624,11 +689,17 @@ class Indexer:
                     DocumentChunk.summary_span.is_(None),
                 ).distinct()
             )
-            needs_chunks = result.first() is not None
-        if not needs_chunks:
+            has_unsummarized = result.first() is not None
+        if not has_unsummarized:
+            return
+        if needs_chunks:
+            priority = PRIORITY_SUMMARIZE_RESULTS
+        elif self.should_summarize_chunks(source, total, n_semantic_chunks):
+            priority = PRIORITY_CHUNK_SUMMARY
+        else:
             return
         await self.submit(
-            PRIORITY_SUMMARIZE_RESULTS,
+            priority,
             self.summarize_document_chunks,
             source=source, document_id=document_id,
             key=(source.id, document_id),
@@ -1237,13 +1308,66 @@ class Indexer:
         )
         return True
 
+    def _summary_length(self, source: DocumentSource) -> int:
+        """Size cap below which a doc summary uses the full text instead of
+        span summaries. File sources carry it on their source config; other
+        sources fall back to the default."""
+        source_config = getattr(source, "source_config", None)
+        if source_config is not None and hasattr(source_config, "summary_length"):
+            return source_config.summary_length
+        return DEFAULT_SUMMARY_LENGTH
+
+    def should_summarize_chunks(
+        self, source: DocumentSource, total: int, n_semantic_chunks: int,
+    ) -> bool:
+        """Whether chunk summaries are worth generating for a document, even at
+        low priority.
+
+        A doc below FULL_DOCUMENT_LENGTH is served as full inline text by
+        fetch, so its chunk summaries are never used. A single semantic chunk
+        at or below the summary cap is the whole document (fetch has the text
+        and the doc summary has the full text), so a per-chunk summary adds
+        nothing. Everything else generates.
+        """
+        return total >= FULL_DOCUMENT_LENGTH and (
+            n_semantic_chunks > 1
+            or total > self._summary_length(source)
+        )
+
+    async def doc_summary_needs_chunks(
+        self, source: DocumentSource, doc: Document,
+    ) -> tuple[bool, str | None]:
+        """Decide whether the document summary needs span summaries, returning
+        the handle's summary alongside the decision.
+
+        The handle probe is invoked once here (it may be expensive), so the
+        predicate and any handle summary are produced together. A handle
+        summary means no span summaries are needed; otherwise span summaries
+        are needed exactly when the document is too large for the full-text
+        case. ``doc`` must have its chunks loaded.
+        """
+        pointer = await source.fetch_document(doc.document_id)
+        handle_summary = await pointer.get_document_summary()
+        if isinstance(handle_summary, str) and handle_summary:
+            return False, handle_summary
+        total = sum(
+            chunk.semantic_length or 0
+            for chunk in doc.chunks
+            if chunk.is_semantic_chunk
+        )
+        if total <= self._summary_length(source):
+            return False, None
+        return True, None
+
     async def summarize_document(
-        self, source: DocumentSource, document_id: str
+        self, source: DocumentSource, document_id: str,
+        handle_summary: str | None = None,
     ) -> bool:
         async with self.context.get_session() as session:
             doc = await session.get(
                 Document, (source.id, document_id),
-                options=[selectinload(Document.summaries)],
+                options=[selectinload(Document.chunks),
+                         selectinload(Document.summaries)],
             )
             child_rows = (await session.execute(
                 select(Document.document_id, Document.summary).where(
@@ -1264,32 +1388,56 @@ class Indexer:
         pointer = await source.fetch_document(document_id)
         metadata_dict = await pointer.get_metadata()
 
-        doc_summary = await pointer.get_document_summary()
+        # Resolve the handle summary: the caller may have already probed it
+        # (summarize_results passes it in, avoiding a second probe); otherwise
+        # probe here. A handle summary means no span summaries are needed.
+        if handle_summary is None:
+            needs_chunks, handle_summary = await self.doc_summary_needs_chunks(
+                source, doc,
+            )
+        else:
+            needs_chunks = False
+
         child_summaries = [
             (child_id, child_summary)
             for child_id, child_summary in child_rows
             if child_summary
         ]
-        # Summary-only documents (e.g. an image) use the handle-provided
-        # summary as-is, with no second LLM pass over it. Everything else is
-        # composed by the LLM from the available inputs below; a
-        # handle-provided summary never bypasses child-summary incorporation
-        # for a parent with subdocuments.
-        if not (doc_summary and not child_summaries):
-            span_summaries = [s.summary for s in sorted(
-                doc.summaries, key=lambda s: s.summary_span
-            ) if s.summary]
+        # A handle summary with no subdocs is the doc summary directly, with
+        # no second LLM pass over it. Everything else is composed by the LLM
+        # from the main-content section -- the handle excerpt, the document's
+        # full text, or its span summaries -- and any child summaries below.
+        # Span summaries are never composed alongside a handle summary.
+        if handle_summary and not child_summaries:
+            doc_summary = handle_summary
+        else:
             sections: list[str] = []
-            if doc_summary:
+            if handle_summary:
                 # Handles supply a bounded excerpt, not the full text;
                 # label it as such.
                 sections.append(
-                    f"Excerpt of the document's text:\n{doc_summary}"
+                    f"Excerpt of the document's text:\n{handle_summary}"
                 )
-            if span_summaries:
+            elif needs_chunks:
+                span_summaries = [s.summary for s in sorted(
+                    doc.summaries, key=lambda s: s.summary_span
+                ) if s.summary]
+                if not span_summaries:
+                    # The doc summary depends on span summaries that do not
+                    # exist yet; yield and let a later pass complete it. The
+                    # readiness check is a read of the stored summaries, never
+                    # the queue.
+                    return False
                 sections.append(
                     "Summaries of parts of the document:\n"
                     + "\n\n".join(span_summaries)
+                )
+            else:
+                full_text = await self._full_text(source, document_id)
+                if not full_text:
+                    return False
+                sections.append(
+                    f"Full text of the document:\n{full_text}"
                 )
             if child_summaries:
                 # Descendant information propagates through immediate-child
@@ -1461,6 +1609,17 @@ class Indexer:
                 document_id=child_id,
                 parent_document_id=document_id,
             ))
+
+    async def _full_text(self, source: DocumentSource, document_id: str) -> str:
+        """Reconstruct the document's full text from its semantic chunks.
+
+        The chunks are read through the source (the byte-to-text boundary), so
+        the result matches what fetch_document would serve.
+        """
+        semantic_chunks = await self._reconstruct_semantic_chunks(
+            source, document_id,
+        )
+        return "".join(chunk.text for chunk in semantic_chunks)
 
     async def _reconstruct_semantic_chunks(
         self, source: DocumentSource, document_id: str

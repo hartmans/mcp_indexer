@@ -147,13 +147,15 @@ async def test_indexer_indexes_text_documents_end_to_end(test_context, tmp_path)
     assert "beta.txt" in doc_ids
 
     # Search must prepare summaries before hydrating its response, including
-    # when indexing left documents without summaries.
+    # when indexing left documents without summaries. These docs are below
+    # FULL_DOCUMENT_LENGTH, so no chunk summaries are generated (fetch serves
+    # them inline); the search returns the chunk hits and the document
+    # summaries, without per-chunk summaries.
     results = await search(indexer, "notes", "alpha", limit=2)
     assert results.results
     assert any(chunks for _, chunks in results.results)
     for document, chunks in results.results:
         assert document.summary
-        assert all(chunk.summary and chunk.summary.summary for chunk in chunks)
 
 
 @pytest.mark.asyncio
@@ -384,8 +386,11 @@ async def test_fetch_document_groups_semantic_chunks_with_span_summaries(
 
 
 @pytest.mark.asyncio
-async def test_indexer_splits_oversized_semantic_chunks_for_summary_only(test_context, tmp_path):
+async def test_indexer_splits_oversized_semantic_chunks_for_summary_only(test_context, tmp_path, monkeypatch):
     """Test that oversized semantic chunks are split for summary only."""
+    # The doc is small; lower FULL_DOCUMENT_LENGTH so it warrants chunk
+    # summaries under the should_summarize_chunks predicate.
+    monkeypatch.setattr("mcp_indexer.indexer.FULL_DOCUMENT_LENGTH", 10)
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
     big_text = "aaaaabbbbbcccccddddd"
@@ -726,3 +731,100 @@ async def test_fetch_document_exposes_immediate_sub_documents(test_context, tmp_
         "notes:short.txt:page-1",
         "notes:short.txt:page-2",
     ]
+
+
+@pytest.mark.asyncio
+async def test_summarize_document_never_summarizes_without_span_summaries(
+    test_context, tmp_path,
+):
+    """A doc without subdocs must not be summarized by summarize_document
+    when its span (chunk) summaries are missing and it has no handle summary.
+
+    Expected behavior: either the doc has no summary, or the chunk summaries
+    are generated. Today summarize_document does not call
+    summarize_document_chunks, so if it produces a doc summary the span
+    summaries must already exist; the invariant is "doc summary => span
+    summaries exist".
+
+    The LLM is mocked to return non-empty results whenever it is called, so a
+    doc summary can only exist if the LLM was actually invoked (or a handle
+    summary was used as-is). The doc exceeds summary_length so the handle
+    supplies no summary (no handle summary), and it has multiple chunks so
+    span summaries would be the meaningful input to a doc summary.
+    """
+    from mcp_indexer.models import Document, ChunkSummary
+    from mcp_indexer.context import Context
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    # A doc well over summary_length (65536) so the handle supplies no
+    # summary; multiple paragraphs so it has several chunks.
+    paragraph = (
+        "This paragraph discusses a detailed topic with substantial prose. "
+    )
+    n = 1200  # ~108000 chars, far over summary_length
+    (docs_dir / "alpha.txt").write_text(
+        "\n\n".join(paragraph + str(i) for i in range(n)), encoding="utf-8",
+    )
+
+    collection_config = CollectionConfig.model_validate({
+        "collection_id": "notes",
+        "tool_prefix": "notes",
+        "description": "Test notes collection",
+        "doc_summary_prompt": "Summarize the document",
+        "chunk_summary_prompt": "Summarize the chunk",
+        "source_blob": {"type": "file", "directory": str(docs_dir)},
+    })
+    server_config = ServerConfig.model_validate({
+        "db_uri": "postgresql://test",
+        "min_size": 10,
+        "max_size": 1000,
+    })
+    config_manager = FakeConfigManager("notes", collection_config, server_config)
+    context = Context(
+        engine=test_context.engine,
+        session_factory=test_context.session_factory,
+        embedding=FakeEmbedding(),
+        llm=FakeLlm(),
+        config=config_manager,
+    )
+    source = FileSource("notes", context=context, collection_config=collection_config)
+    context.collections["notes"] = source
+
+    indexer = Indexer(context)
+    # Index only: creates the chunk rows + embeddings but NOT the chunk
+    # summaries, and NOT the doc summary.
+    await indexer.index_all(index=True, summarize_chunks=False, summarize_documents=False)
+
+    async with test_context.session_factory() as session:
+        doc = (await session.execute(
+            select(Document).where(Document.document_id == "alpha.txt")
+        )).scalar_one()
+        assert doc.summary == ""
+        span_summaries = (await session.execute(
+            select(ChunkSummary).where(ChunkSummary.document_id == "alpha.txt")
+        )).scalars().all()
+    assert span_summaries == [], "precondition: no span summaries before the run"
+
+    # Exercise summarize_document directly. It must not call
+    # summarize_document_chunks; so if it produces a doc summary, the span
+    # summaries would have to already exist (they don't).
+    await indexer.summarize_document(source, "alpha.txt")
+    await indexer.wait_for_idle()
+
+    async with test_context.session_factory() as session:
+        doc = (await session.execute(
+            select(Document).where(Document.document_id == "alpha.txt")
+        )).scalar_one()
+        span_summaries = (await session.execute(
+            select(ChunkSummary).where(ChunkSummary.document_id == "alpha.txt")
+        )).scalars().all()
+
+    # Invariant: a doc summary may only exist if span summaries also exist
+    # (for a doc with its own text, no subdocs, and no handle summary).
+    if doc.summary:
+        assert span_summaries, (
+            "summarize_document produced a doc summary for a doc without "
+            "subdocs, a handle summary, or span summaries. Expected either "
+            "no doc summary, or the chunk summaries to be generated."
+        )

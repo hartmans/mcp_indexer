@@ -137,8 +137,8 @@ async def test_cli_maintenance_is_an_independent_operation(monkeypatch, flags, e
 @pytest.mark.parametrize("deleted", [False, True])
 async def test_stale_summary_cannot_restore_replaced_or_deleted_document(deleted):
     now = datetime(2026, 1, 1)
-    original = SimpleNamespace(last_modified=now, summaries=[])
-    replaced = None if deleted else SimpleNamespace(last_modified=now + timedelta(days=1), summaries=[])
+    original = SimpleNamespace(last_modified=now, summaries=[], chunks=[], document_id="article")
+    replaced = None if deleted else SimpleNamespace(last_modified=now + timedelta(days=1), summaries=[], chunks=[], document_id="article")
     loads = iter([original, replaced])
 
     class _EmptyResult:
