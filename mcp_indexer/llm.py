@@ -172,13 +172,15 @@ class EmbeddingCall(BatchCall):
             provider, _ = _infer_model_and_provider(kwargs["model"], provider=kwargs.get("provider"))
         except ValueError:
             provider = kwargs.get("provider")
-        kwargs.setdefault("timeout", request_timeout)
-        kwargs.setdefault("max_retries", timeout_retries)
-        if provider in {"openai", "azure_openai"} and "check_embedding_ctx_length" not in kwargs:
-            # LangChain's OpenAI wrapper tokenizes with tiktoken and sends token
-            # ids for length-safe embedding. OpenAI-compatible local servers
-            # such as vLLM need raw strings unless their tokenizer is identical.
-            kwargs["check_embedding_ctx_length"] = False
+        if provider in {"openai", "azure_openai"}:
+            kwargs.setdefault("timeout", request_timeout)
+            kwargs.setdefault("max_retries", timeout_retries)
+            if "check_embedding_ctx_length" not in kwargs:
+                # LangChain's OpenAI wrapper tokenizes with tiktoken and sends
+                # token ids for length-safe embedding. OpenAI-compatible local
+                # servers such as vLLM need raw strings unless their tokenizer
+                # is identical.
+                kwargs["check_embedding_ctx_length"] = False
         embeddings = init_embeddings(**kwargs)
         super().__init__(
             embeddings,
