@@ -107,9 +107,34 @@ async def test_llm_single_request(mock_llm_factory):
     assert mock_llm_factory.calls[0] == ["Hello"]
 
 @pytest.mark.asyncio
+async def test_llm_worker_starts_lazily(mock_llm_factory):
+    caller = LlmCall(model="test", batch_timeout=0.05)
+
+    assert caller._worker_task is None
+
+    res = await caller(["Hello"])
+
+    assert res == ["Response to Hello"]
+    assert caller._worker_task is not None
+    assert not caller._worker_task.done()
+
+@pytest.mark.asyncio
+async def test_embedding_worker_starts_lazily(mock_emb_factory):
+    caller = EmbeddingCall(model="test", batch_timeout=0.05)
+
+    assert caller._worker_task is None
+
+    res = await caller(["Hello"])
+
+    assert len(res) == 1
+    assert res[0] == [0.1] * VECTOR_DIMENSIONS
+    assert caller._worker_task is not None
+    assert not caller._worker_task.done()
+
+@pytest.mark.asyncio
 async def test_llm_batch_split(mock_llm_factory):
     caller = LlmCall(model="test", batch_timeout=0.05)
-    # Request 15 prompts -> should split into 10 and 5
+    # Request 15 prompts -> should split into 8 and 7
     prompts = [f"Prompt {i}" for i in range(15)]
     res = await caller(prompts)
     
@@ -117,12 +142,12 @@ async def test_llm_batch_split(mock_llm_factory):
     assert res[0] == "Response to Prompt 0"
     assert res[14] == "Response to Prompt 14"
     assert len(mock_llm_factory.calls) == 2
-    assert len(mock_llm_factory.calls[0]) == 10
-    assert len(mock_llm_factory.calls[1]) == 5
+    assert len(mock_llm_factory.calls[0]) == 8
+    assert len(mock_llm_factory.calls[1]) == 7
 
 @pytest.mark.asyncio
 async def test_llm_multi_request_batching(mock_llm_factory):
-    caller = LlmCall(model="test", batch_timeout=0.05)
+    caller = LlmCall(model="test", batch_size=10, batch_timeout=0.05)
     
     # Fire off two requests: one for 6, one for 4
     # These should be combined into one batch of 10
@@ -203,6 +228,37 @@ async def test_emb_query_realtime(mock_emb_factory):
 async def test_openai_embedding_disables_langchain_token_id_path(mock_emb_factory):
     EmbeddingCall(model="test", provider="openai")
     assert mock_emb_factory.factory_calls[-1]["check_embedding_ctx_length"] is False
+
+
+@pytest.mark.asyncio
+async def test_batch_call_limits_outstanding_calls(mock_llm_factory, monkeypatch):
+    caller = LlmCall(model="test", batch_timeout=0.01, max_batch_size=1)
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    call_count = 0
+
+    async def execute(prompts):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_started.set()
+            await release_first.wait()
+        return [MockMessage(content=f"Response to {prompt}") for prompt in prompts]
+
+    monkeypatch.setattr(caller, "_execute_batch", execute)
+    first = asyncio.create_task(caller(["first"]))
+    await first_started.wait()
+    second = asyncio.create_task(caller(["second"]))
+    await asyncio.sleep(0.02)
+
+    assert caller.queue.empty()
+    assert not second.done()
+
+    release_first.set()
+    assert await asyncio.gather(first, second) == [
+        ["Response to first"],
+        ["Response to second"],
+    ]
 
 @pytest.mark.asyncio
 async def test_openai_embedding_prefix_disables_langchain_token_id_path(mock_emb_factory):

@@ -20,25 +20,33 @@ class BatchCall:
         model: Any,
         batch_size: int = 10,
         batch_timeout: float = 3.0,
+        max_batch_size: int = 8,
     ):
         self.model = model
         self.batch_size = batch_size
         self.batch_timeout = batch_timeout
+        self.semaphore = asyncio.Semaphore(max_batch_size)
         self.queue: asyncio.Queue = asyncio.Queue()
         self.buffer: List[Tuple[int, str, int]] = []
-        self._worker_task = asyncio.create_task(self._queue_worker())
+        self._worker_task: Optional[asyncio.Task] = None
+
+    def _ensure_worker_task(self) -> None:
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._queue_worker())
 
     async def __call__(self, prompts: List[str]) -> List[Any]:
-        if not prompts:
-            return []
+        async with self.semaphore:
+            if not prompts:
+                return []
 
-        future = asyncio.get_event_loop().create_future()
-        await self.queue.put((future, prompts))
-        
-        try:
-            return await future
-        except asyncio.CancelledError:
-            raise
+            self._ensure_worker_task()
+            future = asyncio.get_running_loop().create_future()
+            await self.queue.put((future, prompts))
+
+            try:
+                return await future
+            except asyncio.CancelledError:
+                raise
 
     async def _queue_worker(self):
         pending_requests: Dict[int, Dict[str, Any]] = {}
@@ -70,7 +78,7 @@ class BatchCall:
                 batch_size = min(len(self.buffer), self.batch_size)
                 batch_to_send = self.buffer[:batch_size]
                 self.buffer = self.buffer[batch_size:]
-                await self._dispatch_batch(batch_to_send, pending_requests)
+                asyncio.ensure_future(self._dispatch_batch(batch_to_send, pending_requests))
                 
                 if batch_size < self.batch_size:
                     should_dispatch_partial = False
@@ -120,8 +128,9 @@ class LlmCall(BatchCall):
     """
     def __init__(
         self,
-        batch_size: int = 10,
+        batch_size: int = 8,
         batch_timeout: float = 0.25,
+        max_batch_size: int = 8,
         request_timeout: Optional[float] = 400.0,
         timeout_retries: int = 20,
         **kwargs,
@@ -129,9 +138,15 @@ class LlmCall(BatchCall):
         kwargs.setdefault("timeout", request_timeout)
         kwargs.setdefault("max_retries", timeout_retries)
         llm = init_chat_model(**kwargs).with_retry(stop_after_attempt=3)
-        super().__init__(llm, batch_size=batch_size, batch_timeout=batch_timeout)
+        super().__init__(
+            llm,
+            batch_size=batch_size,
+            batch_timeout=batch_timeout,
+            max_batch_size=max_batch_size,
+        )
 
     async def _execute_batch(self, prompts: List[str|list[dict]]) -> List[Any]:
+        print('sending request: '+str(len(prompts)))
         return await self.model.abatch(prompts)
 
     def _process_item(self, item: Any) -> str:
@@ -147,6 +162,7 @@ class EmbeddingCall(BatchCall):
         dimensions: int = VECTOR_DIMENSIONS,
         batch_size: int = 10,
         batch_timeout: float = 0.25,
+        max_batch_size: int = 64,
         request_timeout: Optional[float] = 400.0,
         timeout_retries: int = 20,
         **kwargs,
@@ -164,7 +180,12 @@ class EmbeddingCall(BatchCall):
             # such as vLLM need raw strings unless their tokenizer is identical.
             kwargs["check_embedding_ctx_length"] = False
         embeddings = init_embeddings(**kwargs)
-        super().__init__(embeddings, batch_size=batch_size, batch_timeout=batch_timeout)
+        super().__init__(
+            embeddings,
+            batch_size=batch_size,
+            batch_timeout=batch_timeout,
+            max_batch_size=max_batch_size,
+        )
 
     async def query(self, text: str, dimensions: Optional[int] = None) -> List[float]:
         dims = dimensions if dimensions is not None else self.dimensions
