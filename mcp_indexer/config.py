@@ -90,6 +90,12 @@ class CollectionInfraConfig(BaseModel):
     doc_summary_prompt: str = "Summarize the following document concisely..."
     chunk_summary_prompt: str = ""
     rerank: bool = False
+    # Rerank mode for resumable search: "yes" (pages drawn only from the
+    # rerank overlay), "background" (best-available: overlay when it holds a
+    # full page, else the vector heap with a loose-signal warning), or "no"
+    # (the reranker is never used). Effective only when a reranker is
+    # configured (``rerank`` or a non-"no" ``rerank_mode``).
+    rerank_mode: Literal["yes", "background", "no"] = "no"
     indexing_mode: Literal["full", "indexed"] | None = None
     min_cosine_distance: float = 0.65
     min_rerank_score: float = 0.5

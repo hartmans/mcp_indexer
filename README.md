@@ -93,7 +93,8 @@ These settings may appear in `[defaults]` or `[collections.<id>]`.
 | --- | --- | --- |
 | `doc_summary_prompt` | `"Summarize the following document concisely..."` | Document summary instruction |
 | `chunk_summary_prompt` | `""` | Chunk summary instruction |
-| `rerank` | `false` | Enable the shared reranker |
+| `rerank` | `false` | Enable the shared reranker (legacy; see `rerank_mode`) |
+| `rerank_mode` | `"no"` | Rerank mode for resumable search: `"yes"`, `"background"`, or `"no"` |
 | `indexing_mode` | Source default | `"full"` enumerates new documents; `"indexed"` indexes on demand |
 | `min_cosine_distance` | `0.65` | Maximum accepted vector cosine distance, despite the name |
 | `min_rerank_score` | `0.5` | Minimum accepted reranker score |
@@ -144,9 +145,34 @@ not perform this refresh.
 ### Reranking
 
 The global `[rerank]` section selects one adapter shared by collections with
-`rerank = true`. `plugin = "qwen"` is the default in-process Transformers adapter;
-install the `rerank` extra for it. `plugin = "llama_cpp"` uses a server with a
-vLLM-compatible rerank API.
+`rerank = true` or a non-`"no"` `rerank_mode`. `plugin = "qwen"` is the default
+in-process Transformers adapter; install the `rerank` extra for it.
+`plugin = "llama_cpp"` uses a server with a vLLM-compatible rerank API.
+
+Resumable search uses a long-running session with foreground and background
+work. `rerank_mode` controls how reranking feeds the returned pages:
+
+* `"no"` — the reranker is never used; pages are drawn by vector distance.
+  This is the default when no reranker is configured.
+* `"background"` — best-available: a page is drawn from the rerank overlay when
+  it holds a full page of non-returned passed hits, otherwise from the vector
+  heap with a loose-signal warning. Rerank runs in the background ahead of the
+  next request and never reranks hits already returned.
+* `"yes"` — pages are drawn only from the rerank overlay; a request pauses when
+  the overlay is short and is serviced by foreground and background rerank.
+
+A reranker configured through the legacy `rerank = true` without an explicit
+`rerank_mode` uses `"background"`.
+
+The session budgets are fixed per search. Each mainstream vector query (document
+and chunk) is bounded by its candidate limit, defaulting to twice the page
+limit; the native round budget (`native_round_budget`, default three times the
+page limit) bounds native candidates per round and is disjoint from the vector
+budgets; the background budget (default six times the page limit) bounds
+background work between requests, measured in round-budget units. Native hits
+are admission hints: they are indexed (and re-queried for their newly indexed
+documents) rather than returned directly, and a native search returning chunk
+candidates is not yet supported.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

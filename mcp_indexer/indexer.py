@@ -346,7 +346,7 @@ class Indexer:
 
     async def ensure_document_indexed(
         self, source: DocumentSource, document_id: str, *, retry_failed: bool = False,
-    ) -> None:
+    ) -> set[str]:
         """Persist a local document ID if absent; never probe an existing document.
 
         A child row implies its parent row exists, so when the requested ID
@@ -357,15 +357,18 @@ class Indexer:
         The request runs immediately in its caller; the index runs it
         initiates are queued at the ensure priority, so they fill free
         worker slots ahead of pass work.
+
+        Returns the set of newly created document IDs (the requested ID plus
+        any missing ancestors). Empty when the document already existed.
         """
         async with self.context.get_session() as session:
             if await session.get(Document, (source.id, document_id)) is not None:
-                return
-        await self._ensure_indexed_walk(source, document_id, retry_failed=retry_failed)
+                return set()
+        return await self._ensure_indexed_walk(source, document_id, retry_failed=retry_failed)
 
     async def _ensure_indexed_walk(
         self, source: DocumentSource, document_id: str, *, retry_failed: bool,
-    ) -> None:
+    ) -> set[str]:
         """Index missing ancestors, from the root down to the requested ID."""
         # Walk up the ID hierarchy, collecting missing ancestors.
         missing_ancestors: list[str] = []
@@ -379,9 +382,13 @@ class Indexer:
                     break
             missing_ancestors.append(parent)
             node = parent
+        created: set[str] = set()
         for ancestor in reversed(missing_ancestors):
             await self._ensure_document_row(source, ancestor, retry_failed=retry_failed)
+            created.add(ancestor)
         await self._ensure_document_row(source, document_id, retry_failed=retry_failed)
+        created.add(document_id)
+        return created
 
     async def _ensure_document_row(
         self, source: DocumentSource, document_id: str, *, retry_failed: bool = False,

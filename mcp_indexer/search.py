@@ -2,6 +2,12 @@
 
 Hits are detached values. Database sessions never span source calls or model
 inference, and response objects are hydrated after summary writes finish.
+
+The session is a long-running candidate pipeline: each advance runs a round
+(native admission -> doc-summary convergence -> re-query -> vector -> rerank)
+that grows the hits heap, then draws a page from it. The hits heap is the
+master candidate set ordered by vector distance; the rerank overlay is the
+subset carrying rerank scores.
 """
 from __future__ import annotations
 
@@ -19,7 +25,7 @@ from sqlalchemy.orm import selectinload
 from .models import Document, DocumentChunk
 from .retrieval import fetch_chunk
 from .search_state import (
-    HitRecord, InvalidSearchCursor, PageWork, SearchAdvanceError, SearchSession,
+    Candidate, InvalidSearchCursor, PageWork, SearchAdvanceError, SearchSession,
 )
 
 if TYPE_CHECKING:
@@ -27,6 +33,11 @@ if TYPE_CHECKING:
     from .plugins.base import DocumentSource
 
 logger = logging.getLogger(__name__)
+
+LOOSE_SIGNAL_WARNING = (
+    "Document order is a loose signal of priority; the agent should consider "
+    "ordering results based on its needs."
+)
 
 
 def set_debug_search(enabled: bool = True) -> None:
@@ -93,8 +104,22 @@ class VectorSearchBatch:
     chunks: list[SearchHit] | Exception
 
 
-async def _vector_type_hits(collection, vector, model, count, offset, threshold):
-    if count == 0:
+async def _distance_hits(
+    collection, vector, model, count, offset, threshold,
+    *, exclude: set[str] | None = None, scope_docs: set[str] | None = None,
+):
+    """Fetch one type's hits ordered by vector distance.
+
+    With ``scope_docs`` set, the query is scoped to those documents (the
+    re-query over newly indexed documents): every matching row is returned,
+    with no offset or limit. Otherwise the query spans the collection,
+    optionally excluding ``exclude`` (session-indexed documents) and
+    paginated by offset/count.
+    """
+    if scope_docs is not None:
+        if not scope_docs:
+            return []
+    elif count == 0:
         return []
     distance = model.embedding.cosine_distance(vector)
     columns = (
@@ -105,16 +130,25 @@ async def _vector_type_hits(collection, vector, model, count, offset, threshold)
          DocumentChunk.embedding_offset, DocumentChunk.embedding_length,
          distance.label("distance"))
     )
-    statement = select(*columns).where(
-        model.collection_id == collection.id, distance <= threshold,
-    )
+    if scope_docs is not None:
+        statement = select(*columns).where(
+            model.document_id.in_(scope_docs), distance <= threshold,
+        )
+    else:
+        statement = select(*columns).where(
+            model.collection_id == collection.id, distance <= threshold,
+        )
+        if exclude:
+            statement = statement.where(model.document_id.not_in(exclude))
     if model is Document:
         statement = statement.where(Document.summary != "")
     statement = statement.order_by(distance, model.document_id)
     if model is DocumentChunk:
         statement = statement.order_by(DocumentChunk.chunk_id)
+    if scope_docs is None:
+        statement = statement.limit(count).offset(offset)
     async with collection.context.get_session() as db:
-        rows = (await db.execute(statement.limit(count).offset(offset))).mappings().all()
+        rows = (await db.execute(statement)).mappings().all()
     hits = []
     for row in rows:
         if model is Document:
@@ -132,12 +166,13 @@ async def _vector_type_hits(collection, vector, model, count, offset, threshold)
 
 async def vector_search_batch(
     collection, vector, document_limit, chunk_limit, min_cosine_distance,
-    *, document_offset=0, chunk_offset=0,
+    *, document_offset=0, chunk_offset=0, exclude: set[str] | None = None,
 ) -> VectorSearchBatch:
     async def discover(model, count, offset):
         try:
-            return await _vector_type_hits(
+            return await _distance_hits(
                 collection, vector, model, count, offset, min_cosine_distance,
+                exclude=exclude,
             )
         except Exception as exc:
             logger.exception("Vector search failed for %s (%s)", collection.id, model.__name__)
@@ -171,7 +206,8 @@ async def _document_summary(indexer: Indexer, source: DocumentSource, document_i
     async def read():
         async with indexer.context.get_session() as session:
             return (await session.execute(select(Document.summary).where(
-                Document.collection_id == source.id, Document.document_id == document_id,
+                Document.collection_id == source.id,
+                Document.document_id == document_id,
             ))).scalar_one_or_none()
 
     summary = await read()
@@ -263,7 +299,12 @@ async def rerank(
 async def assemble_hits(
     indexer: Indexer, collection: DocumentSource, hits: list[SearchHit],
 ) -> list[tuple[Document, list[DocumentChunk]]]:
-    """Persist and summarize selected documents; hydrate in fresh sessions."""
+    """Persist and summarize selected documents; hydrate in fresh sessions.
+
+    Chunk entries appear with a null summary when their span summary has not
+    yet landed (the background summarize_chunks work); fetch_chunk and later
+    pages read current state, so summaries self-heal.
+    """
     grouped: dict[str, list[ChunkHit]] = {}
     for hit in hits:
         chunks = grouped.setdefault(hit.document_id, [])
@@ -272,10 +313,10 @@ async def assemble_hits(
     async def assemble_document(
         document_id: str, chunk_hits: list[ChunkHit],
     ) -> tuple[Document, list[DocumentChunk]]:
-        # Chunk hits need span summaries even when the document summary
-        # already exists, so converge the document's summary tree (which
-        # also lands the document summary itself); a bare document hit
-        # needs only the document summary.
+        # A chunk hit needs the document's summary tree available for its
+        # span; converge the document's summary tree (which also lands the
+        # document summary). A bare document hit needs only the document
+        # summary.
         if chunk_hits:
             await indexer.summarize_results(collection.id, [document_id])
         else:
@@ -300,9 +341,12 @@ async def assemble_hits(
                 else (chunk.embedding_offset == hit.embedding_offset
                       and chunk.embedding_length == hit.embedding_length)
             )), None)
-            if chunk is None or chunk.summary is None or not chunk.summary.summary:
-                logger.warning("Missing chunk or summary for %s: %s", document_id, hit)
+            if chunk is None:
+                logger.warning("Missing chunk for %s: %s", document_id, hit)
                 continue
+            # Include the chunk even without a span summary (null summary);
+            # the background summarize_chunks work lands it off the critical
+            # path and fetches read current state.
             if chunk.chunk_id not in seen:
                 seen.add(chunk.chunk_id)
                 selected.append(chunk)
@@ -378,7 +422,14 @@ def _duplicate_in_group(entries, base_key: tuple, hit: SearchHit) -> bool:
     return False
 
 
-def _accept_hits(session, hits, warnings):
+def _add_candidates(session, hits, warnings):
+    """Admit hits into the master hits heap, honoring the standing rules.
+
+    Returned and failed documents are suppressed; span-containment dedup
+    applies within each (document, metadata) group. The heap is ordered by
+    vector distance (hit.score); the encounter order is kept as a stable
+    tie-breaker.
+    """
     for hit in hits:
         if hit.document_id in session.returned or hit.document_id in session.failed_documents:
             continue
@@ -387,160 +438,303 @@ def _accept_hits(session, hits, warnings):
         except (ValueError, TypeError):
             warnings.append("Discarded a hit with invalid retrieval metadata")
             continue
-        # Drop duplicates per the span-containment rule; distinct spans
-        # under the same metadata are kept separately, disambiguated by span.
         if _duplicate_in_group(
-            ((k, r.hit) for k, r in session.records.items()), key, hit,
+            ((k, c.hit) for k, c in session.candidates.items()), key, hit,
         ):
             continue
         if isinstance(hit, ChunkHit):
             key = (key, hit.embedding_offset, hit.embedding_length)
-        session.records[key] = HitRecord(copy.deepcopy(hit), session.encounter)
+        session.candidates[key] = Candidate(copy.deepcopy(hit), key, session.encounter)
         session.encounter += 1
 
 
+def _returnable(session) -> list[Candidate]:
+    return [c for c in session.candidates.values()
+            if c.hit.document_id not in session.returned
+            and c.hit.document_id not in session.failed_documents
+            and not c.preparation_failed]
+
+
 def _validate_native(batch, session):
-    if batch is None:
-        return
     if not isinstance(batch, NativeSearchBatch):
         raise ValueError("Native discovery must return NativeSearchBatch or None")
     old = (session.native_document_offset, session.native_chunk_offset)
     new = (batch.document_offset, batch.chunk_offset)
-    limits = (session.document_limit, session.chunk_limit)
-    for before, after, count in zip(old, new, limits):
-        if type(after) is not int or after < before or (count == 0 and after != before):
+    for before, after in zip(old, new):
+        if type(after) is not int or after < before:
             raise ValueError("Invalid native continuation offset")
     if new == old:
         raise ValueError("Native discovery did not advance")
-    if (sum(isinstance(hit, DocumentHit) for hit in batch.hits) > session.document_limit
-            or sum(isinstance(hit, ChunkHit) for hit in batch.hits) > session.chunk_limit
-            or any(not isinstance(hit, (DocumentHit, ChunkHit)) for hit in batch.hits)):
+    if sum(isinstance(hit, DocumentHit) for hit in batch.hits) > session.native_round_budget:
         raise ValueError("Invalid native hit batch")
 
 
-async def _discover(collection, session: SearchSession, work: PageWork):
-    async def vector():
-        dl = 0 if session.vector_documents_done else session.document_limit
-        cl = 0 if session.vector_chunks_done else session.chunk_limit
-        if not dl and not cl:
-            return VectorSearchBatch([], [])
-        try:
-            if session.embedding is None:
-                session.embedding = await collection.context.embedding.query(session.natural_query)
-            return await vector_search_batch(
-                collection, session.embedding, dl, cl, session.min_cosine_distance,
-                document_offset=session.vector_document_offset,
-                chunk_offset=session.vector_chunk_offset,
-            )
-        except Exception as exc:
-            return VectorSearchBatch(exc if dl else [], exc if cl else [])
+async def _native_round(indexer, collection, session, work) -> tuple[set[str], bool]:
+    """Admission gate: fetch native candidates and index the new documents.
 
-    async def native():
-        if session.native_done:
-            return None
-        try:
-            batch = await collection.native_search(
-                session.query, document_limit=session.document_limit,
-                chunk_limit=session.chunk_limit,
-                document_offset=session.native_document_offset,
-                chunk_offset=session.native_chunk_offset,
-            )
-            _validate_native(batch, session)
-            return batch
-        except Exception as exc:
-            logger.exception("Native search failed for %s", collection.id)
-            return exc
+    Returns the newly indexed document IDs and whether the round failed
+    (the source raised or returned an invalid batch). A failed round does not
+    advance the native position, so a continuation retries it.
 
-    attempted = (not session.vector_documents_done, not session.vector_chunks_done, not session.native_done)
-    vb, nb = await asyncio.gather(vector(), native())
-    successes = 0
-    for active, kind, outcome in zip(attempted[:2], ("document", "chunk"), (vb.documents, vb.chunks)):
+    Native hits are hints, not results. Each document hint must survive the
+    Xapian gate (the source's own relevance filter, applied by
+    native_search), then be indexed, then survive the cosine gate to enter
+    the hits heap (via the re-query). Already-indexed hints do nothing
+    further: the mainstream vector path surfaces them.
+    """
+    if session.native_done or session.native_round_budget == 0:
+        return set(), False
+    try:
+        batch = await collection.native_search(
+            session.query, document_limit=session.native_round_budget,
+            chunk_limit=0,
+            document_offset=session.native_document_offset,
+            chunk_offset=session.native_chunk_offset,
+        )
+    except Exception:
+        work.warn("Native discovery failed; continuation can retry")
+        return set(), True
+    if batch is None:
+        session.native_done = True
+        return set(), False
+    try:
+        _validate_native(batch, session)
+    except Exception:
+        work.warn("Native discovery failed; continuation can retry")
+        return set(), True
+    session.native_document_offset = batch.document_offset
+    session.native_chunk_offset = batch.chunk_offset
+    new_docs: set[str] = set()
+    for hit in batch.hits:
+        if isinstance(hit, ChunkHit):
+            raise NotImplementedError("native chunk candidates")
+        document_id = hit.document_id
+        logger.debug("native hit for %s: %s native_score=%.4f",
+                     collection.id, document_id, hit.score)
+        try:
+            created = await indexer.ensure_document_indexed(collection, document_id)
+        except Exception:
+            logger.exception("Failed to index native hit %s", document_id)
+            continue
+        if created:
+            new_docs |= created
+            session.session_indexed |= created
+    return new_docs, False
+
+
+async def _doc_summary_convergence(indexer, collection, session, new_docs, work):
+    """Land document summaries (and embeddings) for newly indexed documents.
+
+    Needed so the re-query can distance the documents' own rows. A document
+    whose summary cannot be produced is left to the mainstream (its doc row
+    is excluded by the summary gate) and its chunks are still re-queried.
+    """
+    for document_id in sorted(new_docs):
+        try:
+            await _document_summary(indexer, collection, document_id)
+        except Exception:
+            logger.warning("Could not summarize %s for the re-query", document_id)
+
+
+async def _requery_hits(collection, vector, new_docs, threshold):
+    """Fetch the doc and chunk rows for newly indexed documents, threshold-gated.
+
+    Every matching row is returned (no offset/limit); the cosine gate and the
+    newly-indexed scope bound the result. This is the only path by which a
+    hinted document's rows enter the session (the mainstream excludes
+    session-indexed documents).
+    """
+    documents = await _distance_hits(
+        collection, vector, Document, 0, 0, threshold, scope_docs=new_docs,
+    )
+    chunks = await _distance_hits(
+        collection, vector, DocumentChunk, 0, 0, threshold, scope_docs=new_docs,
+    )
+    return documents, chunks
+
+
+async def _requery_round(collection, session, new_docs, work):
+    """Re-query the newly indexed documents and admit their rows to the heap."""
+    try:
+        documents, chunks = await _requery_hits(
+            collection, session.embedding, new_docs, session.min_cosine_distance,
+        )
+    except Exception as exc:
+        work.warn(f"Re-query failed: {exc}")
+        return
+    _add_candidates(session, documents, work.warnings)
+    _add_candidates(session, chunks, work.warnings)
+
+
+async def _vector_round(collection, session, work) -> tuple[bool, bool]:
+    """Mainstream vector discovery: one batch per unfinished stream, each
+    bounded by its limit and excluding session-indexed documents.
+
+    Returns whether the round made progress (advanced an offset or added
+    candidates) and whether any active stream failed.
+    """
+    if session.vector_documents_done and session.vector_chunks_done:
+        return False, False
+    dl = 0 if session.vector_documents_done else session.document_limit
+    cl = 0 if session.vector_chunks_done else session.chunk_limit
+    if not dl and not cl:
+        return False, False
+    if session.embedding is None:
+        session.embedding = await collection.context.embedding.query(session.natural_query)
+    try:
+        batch = await vector_search_batch(
+            collection, session.embedding, dl, cl, session.min_cosine_distance,
+            document_offset=session.vector_document_offset,
+            chunk_offset=session.vector_chunk_offset,
+            exclude=session.session_indexed or None,
+        )
+    except Exception as exc:
+        work.warn("Vector discovery failed; continuation can retry")
+        return False, True
+    progress = False
+    failed = False
+    for active, kind, outcome in zip((dl, cl), ("document", "chunk"),
+                                    (batch.documents, batch.chunks)):
         if not active:
             continue
         if isinstance(outcome, Exception):
             work.warn(f"Vector {kind} discovery failed; continuation can retry")
+            failed = True
             continue
-        successes += 1
         name = f"vector_{kind}_offset"
         setattr(session, name, getattr(session, name) + len(outcome))
         if not outcome:
             setattr(session, f"vector_{kind}s_done", True)
-        _accept_hits(session, outcome, work.warnings)
-    if attempted[2]:
-        if isinstance(nb, Exception):
-            work.warn("Native discovery failed; continuation can retry")
-        else:
-            successes += 1
-            if nb is None:
-                session.native_done = True
-            else:
-                session.native_document_offset = nb.document_offset
-                session.native_chunk_offset = nb.chunk_offset
-                for hit in nb.hits:
-                    logger.debug("native hit for %s: %s native_score=%.4f",
-                                 collection.id, hit.document_id, hit.score)
-                # Encounter order is documents then chunks, irrespective of source layout.
-                _accept_hits(session, [hit for kind in (DocumentHit, ChunkHit)
-                                      for hit in nb.hits if isinstance(hit, kind)], work.warnings)
-    if any(attempted) and successes == 0 and not any(
-        record.hit is not None for record in session.records.values()
-    ):
-        raise SearchAdvanceError("Discovery failed; retry the same cursor")
-    work.discovery_done = True
+        _add_candidates(session, outcome, work.warnings)
+        progress = True
+    return progress, failed
 
 
-async def _score_candidates(indexer, collection, session, work):
-    unprepared = [record for record in session.records.values()
-                  if not record.finished and record.hit is not None and record.text is None]
-    if session.reranker is None:
-        for record in unprepared:
-            record.score = record.hit.score
-            record.finished = True
+async def _rerank(indexer, collection, session, work):
+    """Rerank everything still returnable and not yet reranked, in batches.
+
+    A candidate that fails the rerank threshold is removed from the hits
+    heap: it is never returned, neither as a rerank hit nor a vector hit.
+    """
+    if session.rerank_mode == "no" or session.reranker is None:
         return
-    outcomes = await asyncio.gather(*(
-        _prepare_hit(indexer, collection, record.hit) for record in unprepared
-    ), return_exceptions=True)
-    for record, outcome in zip(unprepared, outcomes):
-        record.preparation_attempts += 1
-        if isinstance(outcome, asyncio.CancelledError):
-            raise outcome
-        if isinstance(outcome, BaseException):
-            work.warn(f"Could not prepare hit for {record.hit.document_id}")
-            logger.warning("Hit preparation failed: %s", outcome)
-            if record.preparation_attempts >= 2:
-                record.hit = None
-                record.finished = True
-        else:
-            record.hit, record.text = outcome
-    prepared = [record for record in session.records.values()
-                if not record.finished and record.text is not None]
+    unreranked = [c for c in _returnable(session) if c.rerank_score is None]
+    to_prepare = [c for c in unreranked if c.text is None]
+    if to_prepare:
+        outcomes = await asyncio.gather(*(
+            _prepare_hit(indexer, collection, c.hit) for c in to_prepare
+        ), return_exceptions=True)
+        for c, outcome in zip(to_prepare, outcomes):
+            c.preparation_attempts += 1
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                c.preparation_failed = True
+                work.warn(f"Could not prepare hit for {c.hit.document_id}")
+                logger.warning("Hit preparation failed: %s", outcome)
+                if c.preparation_attempts >= 2:
+                    del session.candidates[c.key]
+            else:
+                c.preparation_failed = False
+                c.hit, c.text = outcome
+    prepared = [c for c in unreranked if c.text is not None]
     if not prepared:
         return
     scores = await _score_texts(session.reranker, session.natural_query,
-                                [record.text for record in prepared])
-    for index, record in enumerate(prepared):
-        record.score = scores[index]
-        record.finished = True
-        record.text = None
-        logger.debug("reranked %s: rerank_score=%.4f", record.hit.document_id, record.score)
-        if record.score < session.min_rerank_score:
-            record.hit = None
-        else:
-            record.hit = replace(record.hit, score=record.score)
+                                [c.text for c in prepared])
+    for index, c in enumerate(prepared):
+        c.text = None
+        c.rerank_score = scores[index]
+        logger.debug("reranked %s: rerank_score=%.4f", c.hit.document_id, scores[index])
+        if scores[index] < session.min_rerank_score:
+            del session.candidates[c.key]
 
 
-def _pending_documents(session):
-    grouped = {}
-    for record in session.records.values():
-        if record.finished and record.hit is not None:
-            grouped.setdefault(record.hit.document_id, []).append(record)
+async def _discover(indexer, collection, session, work) -> tuple[bool, bool]:
+    """One discovery: native admission -> doc-summary convergence -> re-query
+    -> vector. Grows the hits heap. The rerank is separate and re-done each
+    advance for the unreranked candidates, so a failed (e.g. reranker) advance
+    reuses its discovery on retry.
+
+    Returns whether the round made progress and whether any stream failed.
+    """
+    failed = False
+    progress = False
+    new_docs, native_failed = await _native_round(indexer, collection, session, work)
+    failed = failed or native_failed
+    progress = progress or bool(new_docs)
+    if new_docs:
+        await _doc_summary_convergence(indexer, collection, session, new_docs, work)
+        await _requery_round(collection, session, new_docs, work)
+    vector_progress, vector_failed = await _vector_round(collection, session, work)
+    failed = failed or vector_failed
+    progress = progress or vector_progress
+    return progress, failed
+
+
+def _overlay_documents(session) -> list[str]:
+    """Document IDs from the rerank overlay, by best rerank score."""
+    grouped: dict[str, list[Candidate]] = {}
+    for c in _returnable(session):
+        if c.rerank_score is None or c.rerank_score < session.min_rerank_score:
+            continue
+        grouped.setdefault(c.hit.document_id, []).append(c)
+
     def order(item):
-        document_id, records = item
-        encounter = min(record.encounter for record in records)
-        if session.reranker is None:
-            return (encounter, document_id)
-        return (-max(record.score for record in records), encounter, document_id)
-    return sorted(grouped.items(), key=order)
+        document_id, cs = item
+        return (-max(c.rerank_score for c in cs),
+                min(c.encounter for c in cs), document_id)
+    return [document_id for document_id, _ in sorted(grouped.items(), key=order)]
+
+
+def _vector_documents(session) -> list[str]:
+    """Document IDs from the hits heap, by best vector distance.
+
+    A document competes by its best hit distance (the smaller of the document
+    distance and the best chunk distance): with score = -distance, the best
+    hit is the maximum score.
+    """
+    grouped: dict[str, list[Candidate]] = {}
+    for c in _returnable(session):
+        grouped.setdefault(c.hit.document_id, []).append(c)
+
+    def order(item):
+        document_id, cs = item
+        return (-max(c.hit.score for c in cs),
+                min(c.encounter for c in cs), document_id)
+    return [document_id for document_id, _ in sorted(grouped.items(), key=order)]
+
+
+def _draw_documents(session, work) -> list[str]:
+    """Best-available page source, in display order.
+
+    The rerank page (the overlay) when the mode allows it and it is full;
+    otherwise the hits heap by vector distance with the loose-signal warning.
+    A short overlay returns what is on hand rather than blocking (the pause
+    is a refinement).
+    """
+    if session.reranker is None or session.rerank_mode == "no":
+        return _vector_documents(session)
+    overlay = _overlay_documents(session)
+    if session.rerank_mode == "yes" or len(overlay) >= session.limit:
+        return overlay
+    work.warn(LOOSE_SIGNAL_WARNING)
+    return _vector_documents(session)
+
+
+def _page_candidates(session, document_ids) -> list[SearchHit]:
+    ids = set(document_ids)
+    return [c.hit for c in session.candidates.values() if c.hit.document_id in ids]
+
+
+def _session_complete(session) -> bool:
+    if not (session.vector_documents_done and session.vector_chunks_done
+            and session.native_done):
+        return False
+    return all(c.hit.document_id in session.returned
+               or c.hit.document_id in session.failed_documents
+               or c.preparation_failed
+               for c in session.candidates.values())
 
 
 def _copy_page(page: SearchResult) -> SearchResult:
@@ -583,10 +777,17 @@ def _copy_page(page: SearchResult) -> SearchResult:
 async def _advance(indexer, collection, session, store, *, initial):
     work = session.work
     if not work.discovery_done:
-        await _discover(collection, session, work)
-    await _score_candidates(indexer, collection, session, work)
-    selected = _pending_documents(session)[:work.limit]
-    hits = [record.hit for _, records in selected for record in records]
+        progress, failed = await _discover(indexer, collection, session, work)
+        if failed and not progress:
+            # Every active stream failed and nothing advanced: signal a
+            # retryable advance failure without rotating the cursor. The work
+            # is left un-done so a continuation retries the discovery.
+            raise SearchAdvanceError("Discovery failed without progress")
+        work.discovery_done = True
+    await _rerank(indexer, collection, session, work)
+    document_ids = _draw_documents(session, work)
+    selected_ids = document_ids[:session.limit]
+    hits = _page_candidates(session, set(selected_ids))
     todo = [hit for hit in hits if hit.document_id not in work.assembly_attempted]
     if todo:
         # Assembly's per-document failures are omitted; successful results are
@@ -602,19 +803,13 @@ async def _advance(indexer, collection, session, store, *, initial):
             work.warn(f"Could not assemble document {document_id}")
             if count >= 2:
                 session.failed_documents.add(document_id)
-    page_results = [work.assembled[document_id] for document_id, _ in selected
+    page_results = [work.assembled[document_id] for document_id in selected_ids
                     if document_id in work.assembled]
     successful = {document.document_id for document, _ in page_results}
     # Snapshot before updating returned IDs or token window.
     snapshot = _copy_page(SearchResult(page_results, None, tuple(work.warnings)))
-    for record in session.records.values():
-        if record.hit is not None and record.hit.document_id in successful | session.failed_documents:
-            record.hit = None
-            record.text = None
-            record.finished = True
     session.returned.update(successful)
-    complete = (session.vector_documents_done and session.vector_chunks_done and session.native_done
-                and not any(record.hit is not None for record in session.records.values()))
+    complete = _session_complete(session)
     store.commit(session, snapshot, complete=complete, initial=initial)
     page = replace(snapshot, resume_cursor=session.current_cursor)
     session.cached_page = page
@@ -628,6 +823,8 @@ async def search(
     indexer: Indexer, collection_id: str, query: str | None = None, limit: int = 5, *,
     document_candidate_limit: int | None = None,
     chunk_candidate_limit: int | None = None,
+    native_round_budget: int | None = None,
+    background_budget: int | None = None,
     rerank_query: str | None = None,
     cursor: str | None = None,
 ) -> SearchResult:
@@ -639,23 +836,23 @@ async def search(
     mismatches add warnings without including the saved private query text.
 
     ``limit`` is a positive maximum number of distinct documents on the page.
-    Candidate limits are nonnegative per-type batch sizes, defaulting to four
-    times the initial limit. Zero disables a type; both cannot be disabled.
-    Candidate sizes, thresholds, and reranker are fixed for the session;
-    conflicting explicit candidate sizes on resume raise ValueError.
+    The mainstream candidate limits (``document_candidate_limit`` and
+    ``chunk_candidate_limit``) are the per-stream round budget, defaulting to
+    twice the limit; ``native_round_budget`` is the native candidates per round
+    (default 3x the limit); ``background_budget`` bounds background work
+    between requests (default 6x the limit). Candidate sizes, thresholds, and
+    reranker are fixed for the session; conflicting explicit values on resume
+    raise ValueError.
 
-    A short or empty page may have a continuation. Each advancement makes at
-    most one discovery batch per unfinished stream and ranks discovered evidence
-    together with pending candidates. Successful scores are retained, including
-    rejected scores, and returned documents are suppressed on later pages.
+    A short or empty page may have a continuation. Each advancement runs one
+    round (native admission, re-query of newly indexed documents, mainstream
+    vector discovery, and rerank) and draws a page from the hits heap. Rerank
+    thresholds and the rerank mode are fixed for the session.
 
     The latest consumed cursor replays the cached page regardless of a changed
     page limit. Advancing its successor invalidates the older replay token.
     InvalidSearchCursor covers unknown, expired, old, and wrong-source tokens;
-    SearchAdvanceError indicates a retryable operation failure. Continuation
-    failures preserve completed discovery and scoring for the same cursor.
-    Initial failures have no client-visible token. Concurrent callers share
-    shielded advancement, so cancelling a waiter does not cancel the work.
+    SearchAdvanceError indicates a retryable operation failure.
     """
     if type(limit) is not int or limit <= 0:
         raise ValueError("limit must be a positive integer")
@@ -666,19 +863,34 @@ async def search(
     if initial:
         if query is None:
             raise ValueError("query is required without a cursor")
-        dl = document_candidate_limit if document_candidate_limit is not None else limit * 4
-        cl = chunk_candidate_limit if chunk_candidate_limit is not None else limit * 4
+        dl = document_candidate_limit if document_candidate_limit is not None else limit * 2
+        cl = chunk_candidate_limit if chunk_candidate_limit is not None else limit * 2
+        nr = native_round_budget if native_round_budget is not None else limit * 3
+        bb = background_budget if background_budget is not None else limit * 6
         if type(dl) is not int or type(cl) is not int or dl < 0 or cl < 0 or not (dl or cl):
             raise ValueError("Candidate limits must be nonnegative with at least one enabled type")
+        if type(nr) is not int or nr < 0:
+            raise ValueError("native_round_budget must be a nonnegative integer")
+        if type(bb) is not int or bb < 0:
+            raise ValueError("background_budget must be a nonnegative integer")
         reranker = collection.reranker
+        if reranker is None:
+            rerank_mode = "no"
+        else:
+            rerank_mode = getattr(collection.config, "rerank_mode", "no")
+            if rerank_mode == "no":
+                # A reranker is configured (via the legacy ``rerank`` bool)
+                # without an explicit mode: use the plan's default.
+                rerank_mode = "background"
         if reranker is not None:
             try:
                 await reranker.setup()
             except Exception as exc:
                 raise SearchAdvanceError("Could not initialize reranker") from exc
         session = SearchSession(
-            query, override, override or query, dl, cl,
-            collection.config.min_cosine_distance, collection.config.min_rerank_score, reranker,
+            query, override, override or query, limit, dl, cl, nr, bb,
+            collection.config.min_cosine_distance, collection.config.min_rerank_score,
+            reranker, rerank_mode,
             vector_documents_done=dl == 0, vector_chunks_done=cl == 0,
         )
         store.add(session)
@@ -695,7 +907,9 @@ async def search(
         # Recheck after waiting; another advancement may have expired this token.
         store.lookup(token)
         for supplied, saved in ((document_candidate_limit, session.document_limit),
-                                (chunk_candidate_limit, session.chunk_limit)):
+                                (chunk_candidate_limit, session.chunk_limit),
+                                (native_round_budget, session.native_round_budget),
+                                (background_budget, session.background_budget)):
             if supplied is not None and supplied != saved:
                 raise ValueError("Candidate limits cannot change while resuming")
         store.touch(session)
@@ -706,7 +920,7 @@ async def search(
             raise InvalidSearchCursor()
         if session.task is None or session.task.done():
             if session.work is None:
-                session.work = PageWork(limit)
+                session.work = PageWork()
             session.task = asyncio.create_task(
                 _advance(indexer, collection, session, store, initial=initial),
             )

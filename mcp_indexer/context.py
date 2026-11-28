@@ -128,7 +128,8 @@ class Context:
                     f"No DocumentSource plugin registered for prefix '{prefix}' (collection '{collection_id}')."
                 )
 
-            if col_config.rerank:
+            rerank_enabled = col_config.rerank or col_config.rerank_mode != "no"
+            if rerank_enabled:
                 if reranker is None:
                     from mcp_indexer.rerank import LlamaCppReranker, QwenReranker
 
@@ -160,7 +161,7 @@ class Context:
                 collection_id=collection_id,
                 context=self,
                 collection_config=col_config,
-                reranker=reranker if col_config.rerank else None,
+                reranker=reranker if rerank_enabled else None,
             )
             self.collections[collection_id] = source
 

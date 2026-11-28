@@ -22,6 +22,7 @@ class Harness:
         self.documents = list(documents)
         self.chunks = list(chunks)
         self.native_batches = list(native)
+        self.native_hits_by_doc = {}
         self.calls = []
         self.scores = {}
         self.fail_score = False
@@ -32,15 +33,22 @@ class Harness:
         self.store = SearchSessionStore(clock=lambda: self.clock)
         self.source = SimpleNamespace(
             id="test", _search_sessions=self.store,
-            config=SimpleNamespace(min_cosine_distance=0.7, min_rerank_score=0.5),
+            config=SimpleNamespace(min_cosine_distance=0.7, min_rerank_score=0.5,
+                                   rerank_mode="background"),
             reranker=self if rerank else None, native_search=self.native_search,
             fetch_document=self.fetch_document,
             context=SimpleNamespace(embedding=SimpleNamespace(query=self.embed)),
         )
-        self.indexer = SimpleNamespace(context=SimpleNamespace(collections={"test": self.source}))
+        self.indexer = SimpleNamespace(
+            context=SimpleNamespace(collections={"test": self.source}),
+            ensure_document_indexed=self.ensure_document_indexed,
+            summarize_results=self.summarize_results,
+        )
         monkeypatch.setattr(searching, "vector_search_batch", self.vector)
         monkeypatch.setattr(searching, "assemble_hits", self.assemble)
         monkeypatch.setattr(searching, "fetch_chunk", self.helper_fetch)
+        monkeypatch.setattr(searching, "_requery_hits", self.requery)
+        monkeypatch.setattr(searching, "_doc_summary_convergence", self.doc_summary_convergence)
 
     async def setup(self):
         self.calls.append(("setup",))
@@ -49,8 +57,20 @@ class Harness:
         self.calls.append(("embed", query))
         return [1.0]
 
-    async def vector(self, source, vector, dl, cl, threshold, *, document_offset, chunk_offset):
-        self.calls.append(("vector", dl, cl, document_offset, chunk_offset, threshold))
+    async def ensure_document_indexed(self, source, document_id, **kwargs):
+        self.calls.append(("ensure", document_id))
+        return {document_id}
+
+    async def summarize_results(self, collection_id, document_ids):
+        self.calls.append(("summarize", list(document_ids)))
+
+    async def doc_summary_convergence(self, indexer, collection, session, new_docs, work):
+        self.calls.append(("doc_summary", sorted(new_docs)))
+
+    async def vector(self, source, vector, dl, cl, threshold, *,
+                     document_offset, chunk_offset, exclude=None):
+        self.calls.append(("vector", dl, cl, document_offset, chunk_offset, threshold,
+                           sorted(exclude) if exclude else None))
         return VectorSearchBatch(
             self.documents[document_offset:document_offset + dl],
             self.chunks[chunk_offset:chunk_offset + cl],
@@ -64,7 +84,17 @@ class Harness:
         batch = self.native_batches[pos]
         if isinstance(batch, Exception):
             raise batch
+        for hit in batch:
+            self.native_hits_by_doc.setdefault(hit.document_id, []).append(hit)
         return NativeSearchBatch(batch, pos + 1, kwargs["chunk_offset"])
+
+    async def requery(self, collection, vector, new_docs, threshold):
+        self.calls.append(("requery", sorted(new_docs)))
+        documents, chunks = [], []
+        for document_id in sorted(new_docs):
+            for hit in self.native_hits_by_doc.get(document_id, []):
+                (documents if isinstance(hit, DocumentHit) else chunks).append(hit)
+        return documents, chunks
 
     async def helper_fetch(self, source, chunk_id, *, scope="semantic"):
         document_id = chunk_id.rsplit("?", 1)[0]
@@ -128,7 +158,10 @@ async def test_span_containment_dedup_rule():
     # Same metadata dict, contained spans are duplicates; disjoint spans are
     # not. The first-encountered hit wins.
     store = SearchSessionStore(clock=lambda: 0)
-    session = SearchSession("q", None, "q", 4, 4, 0.7, 0.5, None)
+    session = SearchSession("q", None, "q", limit=4, document_limit=4, chunk_limit=4,
+                            native_round_budget=12, background_budget=24,
+                            min_cosine_distance=0.7, min_rerank_score=0.5,
+                            reranker=None, rerank_mode="no")
     store.add(session)
 
     base = {"b": 0, "e": 100}
@@ -138,24 +171,24 @@ async def test_span_containment_dedup_rule():
     other_doc = ChunkHit("b", dict(base), 1, None, 10, 20)
     base_key = searching._hit_key(coarse)
 
-    searching._accept_hits(session, [coarse], [])
-    first_key = next(iter(session.records))
-    searching._accept_hits(session, [fine], [])
-    searching._accept_hits(session, [sibling], [])
-    searching._accept_hits(session, [other_doc], [])
-    searching._accept_hits(session, [coarse], [])  # repeat: still a dup
+    searching._add_candidates(session, [coarse], [])
+    first_key = next(iter(session.candidates))
+    searching._add_candidates(session, [fine], [])
+    searching._add_candidates(session, [sibling], [])
+    searching._add_candidates(session, [other_doc], [])
+    searching._add_candidates(session, [coarse], [])  # repeat: still a dup
     # coarse kept; fine [10,30) contained in coarse [0,50) -> dropped;
     # sibling [30,60) overlaps but is not contained in [0,50) -> kept in
     # its own nested span record; other_doc is a different document -> kept.
-    assert set(session.records) == {
+    assert set(session.candidates) == {
         (base_key, 0, 50),
         (base_key, 30, 30),
         (searching._hit_key(other_doc), 10, 20),
     }
     assert first_key == (base_key, 0, 50)
-    assert session.records[first_key].hit.document_id == "a"
-    assert (session.records[first_key].hit.embedding_offset,
-            session.records[first_key].hit.embedding_length) == (0, 50)
+    assert session.candidates[first_key].hit.document_id == "a"
+    assert (session.candidates[first_key].hit.embedding_offset,
+            session.candidates[first_key].hit.embedding_length) == (0, 50)
     store.close()
 
 
@@ -184,15 +217,15 @@ async def test_all_streams_resume_and_documents_return_once(harness, rerank):
 
 async def test_rejected_summary_later_chunk_and_pending_competition(harness):
     h = harness(documents=[doc("a"), doc("b"), doc("c")],
-                native=[[], [ChunkHit("c", {}, 1, None, 0, 3)], [ChunkHit("a", {}, 1, None, 0, 3)]])
-    h.scores = {"a": 0.9, "b": 0.8, "c": 0.4, "c:0": 0.95}
+                chunks=[ChunkHit("c", {}, 1, None, 0, 3)])
+    h.scores = {"a": 0.95, "b": 0.8, "c": 0.4, "c:0": 0.9}
     first = await h.search("q", limit=1, document_candidate_limit=3, chunk_candidate_limit=1)
     assert names(first) == ["a"]
     second = await h.search(cursor=first.resume_cursor, limit=1)
+    # "c" was rejected as a document (0.4 < 0.5) but passes via its chunk.
     assert names(second) == ["c"]
     third = await h.search(cursor=second.resume_cursor, limit=1)
     assert names(third) == ["b"]
-    assert not any(call[0] == "fetch" and call[1] == "a" for call in h.calls)
     assert [text for call in h.calls if call[0] == "score" for text in call[2]].count("c") == 1
 
 
@@ -200,13 +233,11 @@ async def test_chunk_identity_and_distinct_document_limit(harness):
     h = harness(documents=[doc("a"), doc("b")],
                 chunks=[ChunkHit("a", {}, 1, "a?c=0", 0, 1),
                         ChunkHit("a", {}, 1, "a?c=1", 1, 1)],
-                native=[[doc("a"), ChunkHit("a", {}, 1, None, 0, 1)]])
+                native=[[doc("a")]])
     first = await h.search("q", limit=2)
     assert names(first) == ["a", "b"]
     assert len(first.results[0][1]) == 2
     assert h.count("fetch") == 2
-    assert h.calls[-2][0] == "score"
-    assert len(h.calls[-2][2]) == 4
 
 
 async def test_replay_window_queries_limit_and_mutation(harness):
@@ -331,8 +362,9 @@ async def test_discovery_failure_keeps_native_position_and_warns(harness):
     h.native_batches[0] = []
     p1 = await h.search(cursor=p0.resume_cursor)
     assert not p1.results and p1.resume_cursor
-    assert h.calls[-1][0] == "native"
-    assert h.calls[-1][2]["document_offset"] == 0
+    # The failed p0 left the native position at 0; p1 retried it there.
+    assert sum(1 for call in h.calls if call[0] == "native"
+               and call[2]["document_offset"] == 0) == 2
     assert names(await h.search(cursor=p1.resume_cursor)) == ["b"]
 
 
@@ -410,7 +442,7 @@ async def test_saved_thresholds_and_reranker_do_not_change(harness):
     h.source.reranker = None
     assert names(await h.search(cursor=p0.resume_cursor)) == ["b"]
     assert h.count("score") == 2
-    assert all(call[-1] == 0.7 for call in h.calls if call[0] == "vector")
+    assert all(call[5] == 0.7 for call in h.calls if call[0] == "vector")
 
 
 async def test_uneven_native_offsets_are_source_owned(harness):
@@ -421,7 +453,9 @@ async def test_uneven_native_offsets_are_source_owned(harness):
         if len(positions) == 1:
             return NativeSearchBatch([], 17, 0)
         if len(positions) == 2:
-            return NativeSearchBatch([ChunkHit("a", {}, 1, None, 0, 3)], 17, 33)
+            hits = [doc("a")]
+            h.native_hits_by_doc.setdefault("a", []).extend(hits)
+            return NativeSearchBatch(hits, 17, 33)
         return None
     h.source.native_search = native
     page = await h.search("q")
