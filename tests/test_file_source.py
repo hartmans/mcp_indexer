@@ -8,6 +8,7 @@ from mcp_indexer.plugins.file_source import (
     FileSource, FileSourceConfig,
     MARKDOWN_POLICY, HTML_POLICY, RST_POLICY, TEXT_POLICY, extension_policy,
 )
+from mcp_indexer.plugins.base import DocumentNotFoundError
 from mcp_indexer.plugins.plugin import HANDLER_REGISTRY
 from mcp_indexer.plugins.text_document import TextDocument, split_text
 from mcp_indexer.plugins.wikipedia import WikipediaDocument
@@ -351,3 +352,124 @@ async def test_file_source_document_id_escapes_unsafe_path_characters(tmp_path, 
     pointer = await source.fetch_document(document_id)
     async with pointer.bridge.path() as resolved:
         assert resolved == weird_path
+
+
+@pytest.mark.asyncio
+async def test_excludes_file_filters_discovery_and_direct_fetch(tmp_path):
+    (tmp_path / ".excludes").write_text(
+        "# generated exclusions\nfoo/bar/baz.txt\n./foo/other.txt\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "foo" / "bar").mkdir(parents=True)
+    (tmp_path / "foo" / "bar" / "baz.txt").write_text("skip", encoding="utf-8")
+    (tmp_path / "foo" / "other.txt").write_text("skip", encoding="utf-8")
+    (tmp_path / "foo" / "keep.txt").write_text("keep", encoding="utf-8")
+    source = FileSource("col", context=None, collection_config=SimpleCfg(tmp_path))
+
+    assert {doc.document_id async for doc in source.get_documents()} == {"foo/keep.txt"}
+    with pytest.raises(DocumentNotFoundError, match="excluded"):
+        await source.fetch_document("foo/bar/baz.txt")
+    # The control file itself is not ingested.
+    with pytest.raises(DocumentNotFoundError, match="excluded"):
+        await source.fetch_document(".excludes")
+
+
+@pytest.mark.asyncio
+async def test_excludes_file_can_be_configured_or_disabled(tmp_path):
+    (tmp_path / "custom.txt").write_text("hidden", encoding="utf-8")
+    (tmp_path / "included.txt").write_text("visible", encoding="utf-8")
+    (tmp_path / "custom-excludes").write_text("custom.txt\n", encoding="utf-8")
+
+    configured = FileSource(
+        "col", context=None,
+        collection_config=SimpleCfg(tmp_path, excludes_file="custom-excludes"),
+    )
+    assert {doc.document_id async for doc in configured.get_documents()} == {"included.txt"}
+    assert ".excludes" not in {doc.document_id async for doc in configured.get_documents()}
+
+    disabled = FileSource(
+        "col", context=None,
+        collection_config=SimpleCfg(tmp_path, excludes_file=""),
+    )
+    assert {doc.document_id async for doc in disabled.get_documents()} == {
+        "custom.txt", "custom-excludes", "included.txt"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["/tmp/absolute.txt", r"C:\\absolute.txt", "../outside.txt"])
+async def test_excludes_file_entries_must_be_source_relative(tmp_path, entry):
+    # Entries inside the excludes file are source-relative document paths;
+    # this constrains the file *contents*, not the file's own location.
+    (tmp_path / ".excludes").write_text(entry + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        FileSource("col", context=None, collection_config=SimpleCfg(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_excludes_file_accepts_absolute_location(tmp_path):
+    # The exclusion list lives outside the corpus; entries are still
+    # source-relative document paths.
+    corpus = tmp_path / "corpus"
+    (corpus / "sub").mkdir(parents=True)
+    (corpus / "sub" / "hidden.txt").write_text("hidden", encoding="utf-8")
+    (corpus / "visible.txt").write_text("visible", encoding="utf-8")
+    outside = tmp_path / "lists"
+    outside.mkdir()
+    excludes = outside / "list.txt"
+    excludes.write_text("sub/hidden.txt\n", encoding="utf-8")
+
+    source = FileSource(
+        "col", context=None,
+        collection_config=SimpleCfg(corpus, excludes_file=str(excludes)),
+    )
+    assert {doc.document_id async for doc in source.get_documents()} == {"visible.txt"}
+    with pytest.raises(DocumentNotFoundError, match="excluded"):
+        await source.fetch_document("sub/hidden.txt")
+
+
+@pytest.mark.asyncio
+async def test_excludes_file_relative_may_escape_corpus(tmp_path):
+    # A relative excludes_file is anchored at the corpus root and may point
+    # outside it; entries remain source-relative.
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "hidden.txt").write_text("hidden", encoding="utf-8")
+    (corpus / "visible.txt").write_text("visible", encoding="utf-8")
+    (tmp_path / "list.txt").write_text("hidden.txt\n", encoding="utf-8")
+
+    source = FileSource(
+        "col", context=None,
+        collection_config=SimpleCfg(corpus, excludes_file="../list.txt"),
+    )
+    assert {doc.document_id async for doc in source.get_documents()} == {"visible.txt"}
+    with pytest.raises(DocumentNotFoundError, match="excluded"):
+        await source.fetch_document("hidden.txt")
+
+
+@pytest.mark.asyncio
+async def test_excludes_file_absolute_inside_corpus_is_not_ingested(tmp_path):
+    # The same control file spelled as an absolute path still sits inside
+    # the corpus, so it is excluded like the relative default.
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "doc.txt").write_text("doc", encoding="utf-8")
+    (corpus / ".excludes").write_text("", encoding="utf-8")
+
+    source = FileSource(
+        "col", context=None,
+        collection_config=SimpleCfg(corpus, excludes_file=str(corpus / ".excludes")),
+    )
+    assert {doc.document_id async for doc in source.get_documents()} == {"doc.txt"}
+    with pytest.raises(DocumentNotFoundError, match="excluded"):
+        await source.fetch_document(".excludes")
+
+
+def test_document_ids_to_excludes_paths_decode_and_deduplicate():
+    from scripts.document_ids_to_excludes import document_ids_to_paths
+
+    assert document_ids_to_paths([
+        "col:foo%20bar/baz.txt",
+        "./foo bar/baz.txt",
+        "other.txt",
+    ], collection_id="col") == ["foo bar/baz.txt", "other.txt"]

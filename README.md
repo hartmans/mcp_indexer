@@ -116,6 +116,23 @@ A file source uses `type = "file"`. Its required `directory` is the corpus root.
 Optional `include` and `exclude` are lists of glob patterns, both defaulting to
 empty lists. `encoding` defaults to `"utf-8"` and sets the fallback encoding used by text documents.
 `summary_length` defaults to `65536` and controls the source text summary size cap.
+The `excludes_file` setting names the file holding the exclusion list; it
+defaults to `.excludes`. It is an ordinary path: a relative value is read
+from the corpus directory and an absolute value is used as-is, so the list
+may live anywhere on the filesystem. The file contains one source-relative
+file path per line; blank lines and lines beginning with `#` are ignored.
+Paths are exact matches, and a leading `./` is optional. Entries that are
+absolute or that escape the corpus directory are errors. When the excludes
+file sits inside the corpus directory it is not indexed. Set
+`excludes_file = ""` to disable file-based exclusions (including the
+default control-file exclusion).
+
+To turn a list of file-source document IDs into an excludes file, run
+`python scripts/document_ids_to_excludes.py ids.txt -o .excludes`. The script
+decodes URL-escaped paths, removes duplicates, and sorts the output. For IDs
+prefixed with a collection ID, add `--collection-id COLLECTION`; input may also
+be read from standard input by omitting `ids.txt`.
+
 
 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`), and RST (`.rst`) have built-in
 text policies. Textual markup is preserved. Markdown and HTML use major headings
