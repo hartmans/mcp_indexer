@@ -307,6 +307,39 @@ per-batch discovery sizes, defaulting to four times the initial page limit each.
 Zero disables a hit type; both cannot be zero. Python callers have the equivalent
 keyword arguments. These sizes, thresholds, and reranker are fixed for a session.
 
+## Summary prompt tools
+
+Exposed only when the server is started with the `--prompt-tools` flag, these
+tools work directly with the summarization prompts, useful when a summary is
+degraded by a guardrail or an underspecified prompt and you want to iterate on
+it without re-running the index. All of them address documents by the same
+collection-prefixed identifiers used by search and fetch.
+
+* `<collection>_doc_info` — reports which summary path a document takes. The
+  `summary_mode` is `plugin` (a structural summary supplied by the source, for
+  example a Wikipedia lead or an image), `chunk` (the document summary is
+  composed from the chunk-span summaries), or `full_text` (the document summary
+  is generated from the document's full text). It returns the total semantic
+  length and the size cap that separates the last two modes, and, for file-based
+  documents, the source file path.
+* `<collection>_summarize_chunks` — regenerates the document's chunk-span
+  summaries using a caller-supplied `system_prompt` in place of the configured
+  chunk-summary prompt, and stores them. Returns the regenerated spans and the
+  chunk ids each covers.
+* `<collection>_summarize_document` — regenerates the document summary using a
+  caller-supplied `system_prompt` in place of the configured document-summary
+  prompt, and stores it. The document must be summarized-ready (its subtree
+  indexed and its immediate children summarized); otherwise `updated` is false
+  and the stored summary is returned unchanged.
+* `<collection>_extract_text` — writes the document's stored full text (its
+  semantic chunks in order) to a file. Call this only when a human has
+  explicitly asked for the text to be written; use the fetch tools to inspect
+  content. Parent directories of the target path are created as needed.
+
+The summarization tools suppress the normal completion triggers, so the caller
+drives document and parent summarization explicitly rather than having it
+cascade with the configured prompts.
+
 ## Development documentation and verification
 
 [architecture.md](architecture.md) describes component responsibilities and the

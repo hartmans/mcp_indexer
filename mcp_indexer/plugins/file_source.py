@@ -284,7 +284,14 @@ class FileSource(DocumentSource[P]):
         if not self.source_config.directory.is_dir():
             raise OSError(f"Source directory unavailable: {self.source_config.directory}")
 
-    def _document_path(self, document_id: str) -> Path:
+    def document_path(self, document_id: str) -> Path:
+        """The filesystem path of a file-based document.
+
+        Resolves the collection-local ID to its source file under the source
+        directory. Raises ValueError if the ID escapes the source and
+        DocumentNotFoundError if the resolved file is excluded from the
+        collection.
+        """
         relative = Path(self.decode_document_path(document_id))
         root = self.source_config.directory.resolve()
         path = root / relative
@@ -320,7 +327,7 @@ class FileSource(DocumentSource[P]):
                     yield await self.fetch_document(full_doc_id)
 
     def _fetch_document(self, document_id: str) -> P:
-        path = self._document_path(document_id)
+        path = self.document_path(document_id)
         try:
             mtime = datetime.fromtimestamp(path.stat().st_mtime)
         except FileNotFoundError as exc:

@@ -16,6 +16,7 @@ from .indexer import Indexer
 from .search import SearchResult, search
 from .models import Document, DocumentChunk
 from .plugins.base import DocumentSource
+from .prompt_tools import build_prompt_tools
 from .retrieval import fetch_chunk
 
 logger = logging.getLogger(__name__)
@@ -452,7 +453,12 @@ def build_tools(
         )
 
 
-def build_all_tools(server: MCPServer, *, context: Context) -> None:
+def build_all_tools(
+    server: MCPServer,
+    *,
+    context: Context,
+    prompt_tools: bool = False,
+) -> None:
     indexer = Indexer(context)
     for collection_id in sorted(context.collections):
         build_tools(
@@ -461,15 +467,24 @@ def build_all_tools(server: MCPServer, *, context: Context) -> None:
             collection_id=collection_id,
             indexer=indexer,
         )
+        if prompt_tools:
+            build_prompt_tools(
+                server,
+                context=context,
+                collection_id=collection_id,
+                indexer=indexer,
+            )
 
 
 async def _build_server(
     config_path: str | list[str],
+    *,
+    prompt_tools: bool = False,
 ) -> MCPServer:
     context = Context.build_context(config_path)
     await context.build_collections()
     mcp = _create_server()
-    build_all_tools(mcp, context=context)
+    build_all_tools(mcp, context=context, prompt_tools=prompt_tools)
     return mcp
 
 
@@ -494,6 +509,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Run as a streamable HTTP MCP server on this port instead of stdio",
     )
+    parser.add_argument(
+        "--prompt-tools",
+        action="store_true",
+        help="Expose the summary prompt tools (doc_info, summarize_chunks, "
+             "summarize_document, and extract_text) for each collection",
+    )
     return parser
 
 
@@ -504,7 +525,7 @@ def _transport_for_args(args: argparse.Namespace) -> Literal["stdio", "streamabl
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     args = _build_parser().parse_args()
-    mcp = asyncio.run(_build_server(args.config))
+    mcp = asyncio.run(_build_server(args.config, prompt_tools=args.prompt_tools))
     transport = _transport_for_args(args)
     if transport == "stdio":
         mcp.run(transport="stdio")

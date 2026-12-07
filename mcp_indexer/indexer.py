@@ -422,7 +422,7 @@ class Indexer:
         document, so a per-chunk summary adds nothing.
         """
         failed_docs = await self._get_failed_documents(source)
-        summary_length = self._summary_length(source)
+        summary_length = self.summary_length(source)
         async with self.context.get_session() as session:
             # Per-doc stats over semantic chunks (each chunk's root row).
             total = func.coalesce(func.sum(DocumentChunk.semantic_length), 0)
@@ -1246,8 +1246,18 @@ class Indexer:
         return {row[0]: row[1] for row in rows}
 
     async def summarize_document_chunks(
-        self, source: DocumentSource, document_id: str
+        self, source: DocumentSource, document_id: str,
+        *, system_prompt: str | None = None, trigger_summary: bool = True,
     ) -> bool:
+        """Generate (and persist) the document's chunk-span summaries.
+
+        ``system_prompt`` overrides the configured chunk-summary system
+        prompt for this run; ``None`` falls back to
+        ``chunk_summary_prompt or doc_summary_prompt``. ``trigger_summary``
+        controls whether the run schedules the document's own summary as a
+        completion trigger; the MCP prompt tools disable it so the caller
+        drives document summarization explicitly.
+        """
         async with self.context.get_session() as session:
             doc = await session.get(Document, (source.id, document_id))
         if doc is None:
@@ -1258,7 +1268,11 @@ class Indexer:
         if not semantic_chunks:
             return False
 
-        summary_prompt = source.config.chunk_summary_prompt or source.config.doc_summary_prompt
+        summary_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else source.config.chunk_summary_prompt or source.config.doc_summary_prompt
+        )
 
         # Plan the summary spans: one per semantic chunk, split only when the
         # semantic chunk exceeds max_to_summarize, and never splitting an
@@ -1303,12 +1317,13 @@ class Indexer:
             doc.summaries = doc_summaries
             await session.commit()
         # Span summaries are the document's own summary inputs.
-        self._trigger_document_summary(
-            source, document_id, for_parent=False,
-        )
+        if trigger_summary:
+            self._trigger_document_summary(
+                source, document_id, for_parent=False,
+            )
         return True
 
-    def _summary_length(self, source: DocumentSource) -> int:
+    def summary_length(self, source: DocumentSource) -> int:
         """Size cap below which a doc summary uses the full text instead of
         span summaries. File sources carry it on their source config; other
         sources fall back to the default."""
@@ -1331,7 +1346,7 @@ class Indexer:
         """
         return total >= FULL_DOCUMENT_LENGTH and (
             n_semantic_chunks > 1
-            or total > self._summary_length(source)
+            or total > self.summary_length(source)
         )
 
     async def doc_summary_needs_chunks(
@@ -1355,13 +1370,14 @@ class Indexer:
             for chunk in doc.chunks
             if chunk.is_semantic_chunk
         )
-        if total <= self._summary_length(source):
+        if total <= self.summary_length(source):
             return False, None
         return True, None
 
     async def summarize_document(
         self, source: DocumentSource, document_id: str,
         handle_summary: str | None = None,
+        *, system_prompt: str | None = None, trigger_summary: bool = True,
     ) -> bool:
         async with self.context.get_session() as session:
             doc = await session.get(
@@ -1433,7 +1449,7 @@ class Indexer:
                     + "\n\n".join(span_summaries)
                 )
             else:
-                full_text = await self._full_text(source, document_id)
+                full_text = await self.full_text(source, document_id)
                 if not full_text:
                     return False
                 sections.append(
@@ -1451,11 +1467,16 @@ class Indexer:
                 )
             if not sections:
                 return False
+            effective_prompt = (
+                system_prompt
+                if system_prompt is not None
+                else source.config.doc_summary_prompt
+            )
             doc_summary_list = await self.context.llm(
                 [[
                     (
                         "system",
-                        source.config.doc_summary_prompt,
+                        effective_prompt,
                     ),
                     (
                         "user",
@@ -1514,9 +1535,10 @@ class Indexer:
                             normalize_keywords(metadata_dict.get("keywords", [])))
             await session.commit()
         # This summary is now an input to the parent's summary.
-        self._trigger_document_summary(
-            source, document_id, for_parent=True,
-        )
+        if trigger_summary:
+            self._trigger_document_summary(
+                source, document_id, for_parent=True,
+            )
         return True
 
     async def _index_document(
@@ -1610,7 +1632,7 @@ class Indexer:
                 parent_document_id=document_id,
             ))
 
-    async def _full_text(self, source: DocumentSource, document_id: str) -> str:
+    async def full_text(self, source: DocumentSource, document_id: str) -> str:
         """Reconstruct the document's full text from its semantic chunks.
 
         The chunks are read through the source (the byte-to-text boundary), so

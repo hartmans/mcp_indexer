@@ -75,7 +75,7 @@ async def test_missing_fetch_and_missing_root_are_distinct(tmp_path):
 def test_path_escape_is_rejected(tmp_path):
     source = source_for(tmp_path)
     with pytest.raises(ValueError):
-        source._document_path("..%2Fescape.mediawiki")
+        source.document_path("..%2Fescape.mediawiki")
 
 
 async def test_native_search_maps_ids_without_fetching_files(tmp_path, monkeypatch):
