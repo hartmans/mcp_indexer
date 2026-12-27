@@ -235,7 +235,11 @@ use the repository's Python environment:
 ```
 
 The server defaults to stdio. Add `--port PORT` for streamable HTTP and optionally
-`--host HOST` (default `localhost`). The indexing CLI runs indexing, chunk
+`--host HOST` (default `localhost`). `--socket-activation` serves streamable HTTP
+on the listening socket passed by systemd (`LISTEN_PID`/`LISTEN_FDS`).
+`--idle-timeout SECONDS` (streamable HTTP only) exits after that many seconds with
+no requests and no pending indexer work; a held-open GET stream does not count as
+activity. The indexing CLI runs indexing, chunk
 summarization, and document summarization when no operation flags are supplied.
 Use `--index`, `--summarize-chunks`, or `--summarize-documents` to select operations.
 `--debug` writes per-document indexing statistics.

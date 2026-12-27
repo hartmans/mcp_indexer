@@ -11,7 +11,7 @@ from .context import Context
 from .indexer import Indexer
 from .search import search, set_debug_search
 from .search_state import InvalidSearchCursor, SearchAdvanceError
-from .server import search_result_info
+from .server_tools import search_result_info
 
 
 class _SuppressHttpLogs(logging.Filter):

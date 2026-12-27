@@ -162,7 +162,7 @@ async def test_indexer_indexes_text_documents_end_to_end(test_context, tmp_path)
 async def test_fetch_chunk_semantic_returns_first_chunk_with_warning(test_context, tmp_path):
     """A semantic fetch of a non-first chunk returns the first chunk's text,
     its chunk_id, and a warning; no metadata is returned."""
-    from mcp_indexer.server import core_fetch_chunk
+    from mcp_indexer.server_tools import core_fetch_chunk
     from mcp_indexer.models import DocumentChunk
 
     docs_dir = tmp_path / "docs"
@@ -240,7 +240,7 @@ async def test_fetch_document_full_text_is_not_duplicated_per_embedding_row(
     branch must fetch each semantic chunk once, not once per embedding row:
     the semantic text is shared by every row in the chunk, so a per-row fetch
     would repeat it."""
-    from mcp_indexer.server import core_fetch_document
+    from mcp_indexer.server_tools import core_fetch_document
     from mcp_indexer.models import DocumentChunk
 
     docs_dir = tmp_path / "docs"
@@ -307,8 +307,8 @@ async def test_fetch_document_groups_semantic_chunks_with_span_summaries(
     of embedding chunks. The root chunk_id is the first embedding chunk; the
     top-level summary is the root's span summary, and an embedding chunk carries
     a summary only when it is the first row of a new summary span."""
-    import mcp_indexer.server as server
-    from mcp_indexer.server import core_fetch_document
+    import mcp_indexer.server_tools as server
+    from mcp_indexer.server_tools import core_fetch_document
     from mcp_indexer.models import DocumentChunk
 
     monkeypatch.setattr(server, "FULL_DOCUMENT_LENGTH", 0)
@@ -583,7 +583,7 @@ async def test_metadata_persisted_and_exposed_in_responses(test_context, tmp_pat
     dedicated-column fields extracted, and are exposed on tool responses
     without overriding tool-owned fields."""
     from mcp_indexer.plugins.plugin import DocumentPlugin
-    from mcp_indexer.server import core_fetch_document
+    from mcp_indexer.server_tools import core_fetch_document
     from mcp_indexer.models import Document
 
     async def get_metadata(self):
@@ -666,7 +666,7 @@ async def test_fetch_document_exposes_immediate_sub_documents(test_context, tmp_
     """fetch_document lists the immediate subdocuments, so children are
     discoverable rather than merely addressable."""
     from types import SimpleNamespace
-    from mcp_indexer.server import core_fetch_document
+    from mcp_indexer.server_tools import core_fetch_document
 
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()

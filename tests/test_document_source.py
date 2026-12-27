@@ -7,7 +7,7 @@ import pytest
 from mcp_indexer.models import Document, DocumentChunk
 from mcp_indexer.llm import VECTOR_DIMENSIONS
 from mcp_indexer.plugins.base import ChunkInfo, DocumentHandle, DocumentSource, create_embedding_chunks
-from mcp_indexer.server import result_info
+from mcp_indexer.server_tools import result_info
 
 
 class MockDocumentHandle(DocumentHandle):

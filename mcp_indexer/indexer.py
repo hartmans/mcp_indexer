@@ -1076,6 +1076,10 @@ class Indexer:
             handle.write("\n")
             handle.flush()
 
+    def is_idle(self) -> bool:
+        """True when no indexer work is queued or running."""
+        return not self._in_flight and not self._pending
+
     async def wait_for_idle(self):
         while True:
             await self._idle.wait()
