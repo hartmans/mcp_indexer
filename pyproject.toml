@@ -39,7 +39,7 @@ docling = [
 # it loads without them; they are only needed when a wikipedia collection runs.
 wikipedia = [
     "mwparserfromhell",
-    "xapian",
+    "xapian-bindings",
 ]
 test = [
     "pytest",
